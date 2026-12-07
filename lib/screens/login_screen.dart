@@ -18,6 +18,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool _isRegisterMode = false;
   bool _isLoading = false;
+  String _selectedRole = 'mahasiswa';
 
   Future<void> _submit() async {
     final name = _nameController.text.trim();
@@ -29,7 +30,8 @@ class _LoginScreenState extends State<LoginScreen> {
       _showMessage('Email dan password wajib diisi.');
       return;
     }
-    if (_isRegisterMode && (name.isEmpty || nim.isEmpty)) {
+    if (_isRegisterMode && _selectedRole == 'mahasiswa' &&
+        (name.isEmpty || nim.isEmpty)) {
       _showMessage('Nama lengkap dan NIM wajib diisi saat mendaftar.');
       return;
     }
@@ -48,33 +50,80 @@ class _LoginScreenState extends State<LoginScreen> {
           password: password,
         );
         final user = credential.user!;
-        await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
-          'uid': user.uid,
-          'name': name,
-          'nim': nim,
-          'email': email,
-          'createdAt': FieldValue.serverTimestamp(),
-        });
-        if (!mounted) return;
-        _showMessage('Pendaftaran berhasil. Sesi login aktif.');
+        if (_selectedRole == 'mahasiswa') {
+          await FirebaseFirestore.instance.collection('users').doc(user.uid).set({
+            'uid': user.uid,
+            'name': name,
+            'nim': nim,
+            'email': email,
+            'role': 'mahasiswa',
+            'createdAt': FieldValue.serverTimestamp(),
+          });
+          if (!mounted) return;
+          _showMessage('Pendaftaran mahasiswa berhasil.');
+        } else {
+          // Role dosen tidak dibuat dari aplikasi karena Firestore Rules
+          // memang melarang client menulis collection roles.
+          final newUid = user.uid;
+          await FirebaseAuth.instance.signOut();
+          if (!mounted) return;
+          await showDialog<void>(
+            context: context,
+            barrierDismissible: false,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('Pendaftaran dosen berhasil'),
+              content: SelectableText(
+                'Akun berhasil dibuat. Agar bisa masuk sebagai dosen, admin '
+                'harus menambahkan dokumen roles/$newUid dengan field role = dosen.\n\n'
+                'UID akun dosen:\n$newUid',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Mengerti'),
+                ),
+              ],
+            ),
+          );
+        }
       } else {
         credential = await FirebaseAuth.instance.signInWithEmailAndPassword(
           email: email,
           password: password,
         );
         final user = credential.user!;
-        final profileRef =
-            FirebaseFirestore.instance.collection('users').doc(user.uid);
-        final profile = await profileRef.get();
+        final db = FirebaseFirestore.instance;
+        final roleDoc = await db.collection('roles').doc(user.uid).get();
+        final actualRole = (roleDoc.data()?['role'] ?? 'mahasiswa')
+            .toString()
+            .toLowerCase();
 
-        if (!profile.exists) {
+        // Pilihan pada layar login hanya menentukan jenis login yang diminta.
+        // Hak dosen tetap diverifikasi dari roles/{uid} di Firestore.
+        if (_selectedRole == 'dosen' && actualRole != 'dosen') {
           await FirebaseAuth.instance.signOut();
           _showMessage(
-            'Profil mahasiswa untuk akun ini belum ditemukan. Silakan daftar akun baru atau hubungi admin.',
+            'Akun ini belum terdaftar sebagai dosen. Hubungi admin untuk mendapatkan akses dosen.',
           );
           return;
         }
-        // AuthGate akan mendeteksi sesi aktif dan membuka beranda secara otomatis.
+        if (_selectedRole == 'mahasiswa' && actualRole == 'dosen') {
+          await FirebaseAuth.instance.signOut();
+          _showMessage(
+            'Akun ini terdaftar sebagai dosen. Silakan pilih Login sebagai Dosen.',
+          );
+          return;
+        }
+
+        final profile = await db.collection('users').doc(user.uid).get();
+        if (!profile.exists && actualRole != 'dosen') {
+          await FirebaseAuth.instance.signOut();
+          _showMessage(
+            'Profil mahasiswa belum ditemukan. Silakan daftar akun mahasiswa atau hubungi admin.',
+          );
+          return;
+        }
+        // AuthGate membuka dashboard berdasarkan role resmi di Firestore.
       }
     } on FirebaseAuthException catch (e) {
       debugPrint('Firebase Auth Error: ${e.code}');
@@ -100,6 +149,39 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+
+  Widget _roleChoice({
+    required String title,
+    required IconData icon,
+    required String role,
+  }) {
+    final selected = _selectedRole == role;
+    return InkWell(
+      onTap: _isLoading ? null : () => setState(() => _selectedRole = role),
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
+        decoration: BoxDecoration(
+          color: selected ? Colors.blue.withValues(alpha: 0.08) : Colors.white,
+          border: Border.all(
+            color: selected ? Colors.blue : Colors.grey.shade300,
+            width: selected ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Column(
+          children: [
+            Icon(icon, size: 30, color: selected ? Colors.blue : Colors.blueGrey),
+            const SizedBox(height: 8),
+            Text(title, style: TextStyle(fontWeight: FontWeight.bold, color: selected ? Colors.blue : Colors.black87)),
+            const SizedBox(height: 10),
+            Icon(selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                color: selected ? Colors.blue : Colors.blueGrey, size: 18),
+          ],
+        ),
+      ),
+    );
+  }
 
   void _showMessage(String message) {
     if (!mounted) return;
@@ -134,15 +216,49 @@ class _LoginScreenState extends State<LoginScreen> {
                     'Presensi Mahasiswa',
                     style: TextStyle(fontSize: 27, fontWeight: FontWeight.bold),
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _isRegisterMode
-                        ? 'Buat akun dan lengkapi identitas mahasiswa'
-                        : 'Login untuk melanjutkan presensi',
-                    textAlign: TextAlign.center,
-                  ),
+                  if (_isRegisterMode || _selectedRole == 'mahasiswa') ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _isRegisterMode
+                          ? (_selectedRole == 'dosen'
+                              ? 'Buat akun dosen'
+                              : 'Buat akun dan lengkapi identitas mahasiswa')
+                          : 'Login untuk melanjutkan presensi',
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
                   const SizedBox(height: 28),
-                  if (_isRegisterMode) ...[
+                  if (!_isRegisterMode) ...[
+                    const Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'Login sebagai',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _roleChoice(
+                            title: 'Mahasiswa',
+                            icon: Icons.school_outlined,
+                            role: 'mahasiswa',
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _roleChoice(
+                            title: 'Dosen',
+                            icon: Icons.co_present_outlined,
+                            role: 'dosen',
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 20),
+                  ],
+                  if (_isRegisterMode && _selectedRole == 'mahasiswa') ...[
                     TextField(
                       controller: _nameController,
                       textCapitalization: TextCapitalization.words,
@@ -215,7 +331,9 @@ class _LoginScreenState extends State<LoginScreen> {
                     child: Text(
                       _isRegisterMode
                           ? 'Sudah punya akun? Login'
-                          : 'Belum punya akun? Daftar mahasiswa',
+                          : (_selectedRole == 'dosen'
+                              ? 'Belum punya akun? Daftar dosen'
+                              : 'Belum punya akun? Daftar mahasiswa'),
                     ),
                   ),
                 ],
